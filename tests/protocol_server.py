@@ -26,7 +26,10 @@ class FailureNLFit(FakeNLFit):
     def result(self):
         if self._wks.name == "ResultFailure":
             raise RuntimeError("controlled fit result failure")
-        return super().result()
+        response = super().result()
+        if self._wks.name == "NotConverged":
+            response["fitstatus"] = -200
+        return response
 
     def report(self):
         if self._wks.name == "ReportFailure":
@@ -49,7 +52,7 @@ class FailureGraph(FakeGraph):
 class ProtocolOrigin(FakeOrigin):
     def __init__(self):
         super().__init__()
-        for name in ("FitData", "ResultFailure", "ReportFailure", "PlotPartial"):
+        for name in ("FitData", "ResultFailure", "ReportFailure", "PlotPartial", "NotConverged"):
             sheet = self.new_sheet(lname=name)
             for index, values in enumerate(([1, 2, 3], [3, 5, 7], [4, 6, 8])):
                 sheet.from_list(index, values)

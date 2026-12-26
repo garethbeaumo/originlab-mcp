@@ -152,3 +152,9 @@ def test_expired_queued_mutation_never_runs(monkeypatch):
         lock.release()
     manager.execute(lambda op: writes.append("fresh"), dispatch_timeout=1)
     assert writes == ["fresh"]
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_nonfinite_timeout_defaults(value):
+    assert parse_dispatch_timeout_seconds({"ORIGINLAB_MCP_DISPATCH_TIMEOUT": value}) == 90.0
+    assert resolve_dispatch_timeout(float(value), environ={"ORIGINLAB_MCP_DISPATCH_TIMEOUT": "42"}) == 42.0

@@ -311,3 +311,8 @@ class TestPeriodicAutosave:
         info = OriginManager(idle_timeout=0).get_info()
         assert info["autosave_interval"] == 120.0
         assert info["autosave_enabled"] is True
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_nonfinite_autosave_interval_defaults(value):
+    assert AutosavePolicy.from_env({"ORIGINLAB_MCP_AUTOSAVE_INTERVAL": value}).interval_seconds == 300.0

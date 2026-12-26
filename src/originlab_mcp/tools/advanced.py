@@ -100,18 +100,16 @@ def register_advanced_tools(mcp, manager) -> None:
                 ],
             )
 
-        autosave = {"attempted": False, "saved": False, "path": None, "message": ""}
-        if should_autosave_labtalk(command, confirm=confirm):
-            autosave = manager.preflight_autosave("execute_labtalk")
-
         def _exec(op):
-            result = op.lt_exec(command)
-            return result
+            autosave = {"attempted": False, "saved": False, "path": None, "message": ""}
+            if should_autosave_labtalk(command, confirm=confirm):
+                autosave = manager.preflight_autosave("execute_labtalk", op=op)
+            return op.lt_exec(command), autosave
 
         if timeout is None:
-            result = manager.execute(_exec)
+            result, autosave = manager.execute(_exec)
         else:
-            result = manager.execute(_exec, dispatch_timeout=timeout)
+            result, autosave = manager.execute(_exec, dispatch_timeout=timeout)
 
         warnings = [
             "此操作通过逃生舱（execute_labtalk）执行，不属于标准调用路径。",
