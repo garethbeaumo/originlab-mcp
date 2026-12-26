@@ -52,6 +52,7 @@ class OriginManager:
         auto_recover_active: bool = True,
     ) -> None:
         self._com_lock = threading.Lock()
+        self._dispatch_state = threading.local()
         self._connected = False
         self._op: OriginProProtocol | None = None
         self._auto_recover_active = auto_recover_active
@@ -68,6 +69,8 @@ class OriginManager:
         self._active_graph: str | None = None
         # Last known project path for in-place autosave (optional)
         self._project_path: str | None = None
+        # Only paths explicitly opened by the tool as read-only are known.
+        self._readonly_project_path: str | None = None
 
         logger.info(
             "OriginManager 初始化完成（空闲超时=%ds）", self._idle_timeout
@@ -131,6 +134,7 @@ class OriginManager:
                 or interval <= 0
                 or not self._connected
                 or not self._project_path
+                or self._known_readonly(self._project_path)
             ):
                 return
 
@@ -186,6 +190,8 @@ class OriginManager:
                     "path": None,
                     "message": "no project path; periodic autosave skipped",
                 }
+            if self._known_readonly(path):
+                return self._readonly_autosave_status(path)
             self.save_project_checked(op, path)
             return {
                 "attempted": True,
@@ -323,23 +329,32 @@ class OriginManager:
                     self._active_worksheet = None
                     self._active_graph = None
 
-    def close_and_exit(self) -> None:
-        """关闭 Origin 应用程序并释放连接。
+    def close_and_exit(self, *, preflight: bool = False) -> dict[str, Any] | None:
+        """Close Origin explicitly, reporting failures rather than claiming success.
 
-        先确保 COM 连接有效，再调用 op.exit() 正常退出 Origin。
+        The optional preflight and exit share the serialized dispatch. An
+        unsuccessful save in required mode must not close or detach Origin.
         """
-        self._cancel_idle_timer()
-        self._cancel_autosave_timer()
-        if self._op is not None:
+        if not self.is_connected:
+            return None
+
+        def _exit(op: OriginProProtocol) -> dict[str, Any] | None:
+            status = self.preflight_autosave("close_origin", op=op) if preflight else None
+            self._check_dispatch_deadline()
             try:
-                self.ensure_connected()
-                self.op.exit()
+                op.exit()
                 logger.info("已关闭 Origin")
-            except Exception as e:
-                logger.warning("关闭 Origin 时出错: %s", e)
             finally:
+                # On an exception the connection is uncertain; do not promise
+                # it survived or report a successful close.
                 self._connected = False
                 self._op = None
+                self._active_worksheet = None
+                self._active_graph = None
+                self.project_path = None
+            return status
+
+        return self.execute(_exit)
 
     def ensure_connected(self) -> None:
         """检查连接有效性，必要时重连。"""
@@ -382,6 +397,18 @@ class OriginManager:
     # -----------------------------------------------------------------
     # 线程安全执行
     # -----------------------------------------------------------------
+
+    def _check_dispatch_deadline(self) -> None:
+        """Reject work not yet started if a connection/preflight used the budget."""
+        deadline = getattr(self._dispatch_state, "deadline", None)
+        if deadline is not None and time.monotonic() >= deadline:
+            from originlab_mcp.exceptions import ToolError
+
+            raise ToolError(
+                "Origin 调度预算已耗尽；尚未开始后续操作。",
+                error_type="timeout", target="dispatch_timeout",
+                hint="前置连接或保存可能已完成，请先核查当前工程状态，再重试。",
+            )
 
     def execute(
         self,
@@ -442,11 +469,13 @@ class OriginManager:
                         hint="请等待前一个操作完成并关闭 Origin 对话框，再重新提交。",
                     )
                 self._cancel_idle_timer()
-                self.ensure_connected()
-                op = self.op
+                self._dispatch_state.deadline = deadline
                 try:
-                    return func(op, *args, **kwargs)
+                    self.ensure_connected()
+                    self._check_dispatch_deadline()
+                    return func(self.op, *args, **kwargs)
                 finally:
+                    del self._dispatch_state.deadline
                     # 操作完成后启动空闲计时器（而不是立即 detach）
                     self._reset_idle_timer()
                     self._reset_autosave_timer()
@@ -502,6 +531,23 @@ class OriginManager:
         else:
             self._cancel_autosave_timer()
 
+    def mark_project_opened(self, path: str | None, *, readonly: bool = False) -> None:
+        """Record an explicitly successful open, save-as or new-project call."""
+        self._readonly_project_path = str(Path(path).resolve()) if path and readonly else None
+        self.project_path = path
+
+    def _known_readonly(self, path: str) -> bool:
+        return self._readonly_project_path is not None and Path(path).resolve() == Path(
+            self._readonly_project_path
+        )
+
+    @staticmethod
+    def _readonly_autosave_status(path: str) -> dict[str, Any]:
+        return {
+            "attempted": False, "saved": False, "path": path,
+            "message": "readonly project; autosave skipped (use save_project with a new path)",
+        }
+
     def resolve_project_path(self, op: OriginProProtocol | None = None) -> str | None:
         """Resolve a live project path; never use a cached save destination.
 
@@ -539,11 +585,20 @@ class OriginManager:
         error = validate_output_path(path)
         if error:
             raise ValueError(error)
+        if self._known_readonly(path):
+            raise ValueError("当前项目以只读方式打开，请指定不同的保存路径。")
         if not op.save(path):
             raise RuntimeError(f"Origin 未能保存项目: {path}")
 
-    def preflight_autosave(self, reason: str) -> dict[str, Any]:
+    def preflight_autosave(
+        self, reason: str, *, op: OriginProProtocol | None = None,
+    ) -> dict[str, Any]:
         """Save the project in place before a destructive operation.
+
+        Destructive tools pass the live backend from their execute callback so
+        save and mutation cannot be interleaved by another manager dispatch.
+        Calling without a backend performs a standalone preflight for legacy
+        callers. Passing op requires holding the manager's COM lock.
 
         Returns a small status dict consumed by tool responses:
         ``{"attempted": bool, "saved": bool, "path": str|None, "message": str}``
@@ -555,6 +610,7 @@ class OriginManager:
         from originlab_mcp.utils.autosave import AutosavePolicy
 
         policy = AutosavePolicy.from_env()
+        self._check_dispatch_deadline()
         if not policy.enabled:
             return {
                 "attempted": False,
@@ -572,8 +628,11 @@ class OriginManager:
                     "path": None,
                     "message": "no project path; autosave skipped",
                 }
+            if self._known_readonly(path):
+                return self._readonly_autosave_status(path)
             # Pass path explicitly so in-memory fakes and Origin both persist
             # to the known project file (not an anonymous empty save).
+            self._check_dispatch_deadline()
             self.save_project_checked(op, path)
             return {
                 "attempted": True,
@@ -583,13 +642,14 @@ class OriginManager:
             }
 
         try:
-            # Prefer execute() so connection/idle timer semantics stay consistent.
-            # Callers must invoke this *before* their own execute() — Lock is
-            # non-reentrant.
-            status = self.execute(_save)
+            status = _save(op) if op is not None else self.execute(_save)
+            # A combined dispatch must not start its destructive operation
+            # after a slow preflight exceeded the client's soft deadline.
+            self._check_dispatch_deadline()
         except ToolError:
             raise
         except Exception as exc:
+            self._check_dispatch_deadline()
             if policy.required:
                 raise ToolError(
                     f"破坏性操作前自动保存失败: {exc}",
@@ -607,7 +667,7 @@ class OriginManager:
 
         if policy.required and not status.get("saved"):
             raise ToolError(
-                f"破坏性操作前需要已保存的项目路径（reason={reason}）。",
+                f"破坏性操作前需要可写的已保存项目路径（reason={reason}）。",
                 error_type="invalid_input",
                 target="autosave",
                 hint=(

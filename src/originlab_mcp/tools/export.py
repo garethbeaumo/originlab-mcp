@@ -15,6 +15,10 @@ from __future__ import annotations
 
 import csv
 import os
+import tempfile
+from collections import Counter
+from contextlib import suppress
+from itertools import zip_longest
 from typing import Any
 
 from originlab_mcp.utils.annotations import (
@@ -68,6 +72,66 @@ def _save_figure(graph: Any, path: str, fmt: str, width: int) -> str:
     if not isinstance(actual, str) or not actual.strip():
         raise RuntimeError("Origin save_fig 未返回已导出的文件路径；输出未确认")
     return actual
+
+
+def _csv_columns(wks: Any, include_units: bool) -> tuple[list[dict[str, Any]], bool]:
+    """Return unique headers plus the original column metadata in index order."""
+    columns: list[dict[str, Any]] = []
+    for index in range(wks.cols):
+        long_name = get_column_label(wks, index, "L")
+        short_name = get_column_label(wks, index, "G")
+        units = get_column_label(wks, index, "U")
+        base = long_name or short_name or f"Col{index + 1}"
+        columns.append({
+            "index": index, "long_name": long_name, "short_name": short_name,
+            "units": units, "header": f"{base} [{units}]" if include_units and units else base,
+        })
+
+    counts = Counter(col["header"] for col in columns)
+    # Reserve every original heading so a generated name cannot hide another
+    # column whose real long/short name happens to match the generated suffix.
+    used = set(counts)
+    disambiguated = False
+    for col in columns:
+        base = col["header"]
+        if counts[base] == 1:
+            continue
+        disambiguated = True
+        if not include_units and col["units"]:
+            base += f" [{col['units']}]"
+        identifier = col["short_name"] or f"Col{col['index'] + 1}"
+        candidate = f"{base} ({identifier})"
+        suffix = 2
+        while candidate in used:
+            candidate = f"{base} ({identifier}) #{suffix}"
+            suffix += 1
+        used.add(candidate)
+        col["header"] = candidate
+    return columns, disambiguated
+
+
+def _write_csv_atomically(path: str, headers: list[str], columns: list[list[Any]]) -> None:
+    """Replace only after the complete CSV is written; preserve existing output on failure."""
+    destination = os.path.realpath(path)
+    error = validate_output_path(destination)
+    if error:
+        raise ValueError(error)
+    temporary: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="", delete=False,
+            dir=os.path.dirname(destination), prefix=".originlab-", suffix=".csv.tmp",
+        ) as stream:
+            temporary = stream.name
+            writer = csv.writer(stream)
+            writer.writerow(headers)
+            writer.writerows(zip_longest(*columns, fillvalue=""))
+        os.replace(temporary, destination)
+        temporary = None
+    finally:
+        if temporary is not None:
+            with suppress(FileNotFoundError):
+                os.unlink(temporary)
 
 
 def register_export_tools(mcp: Any, manager: Any) -> None:
@@ -295,6 +359,7 @@ def register_export_tools(mcp: Any, manager: Any) -> None:
     def export_worksheet_to_csv(
         output_path: str,
         sheet_name: str | None = None,
+        include_units: bool = False,
     ) -> dict:
         r"""Export worksheet data as a CSV file.
 
@@ -328,32 +393,19 @@ def register_export_tools(mcp: Any, manager: Any) -> None:
         def _export(op: Any) -> dict[str, Any]:
             wks = find_worksheet(op, target_name)
 
-            headers = []
-            for ci in range(wks.cols):
-                long_name = get_column_label(wks, ci, "L")
-                short_name = get_column_label(wks, ci, "G")
-                headers.append(long_name or short_name or f"Col{ci + 1}")
-
-            data_lists = [wks.to_list(ci) for ci in range(wks.cols)]
+            columns, disambiguated = _csv_columns(wks, include_units)
+            headers = [col["header"] for col in columns]
+            data_lists = [wks.to_list(ci) for ci in range(len(columns))]
             max_rows = max((len(d) for d in data_lists), default=0)
-
-            with open(output_path, "w", encoding="utf-8", newline="") as f:
-                writer = csv.writer(f)
-                writer.writerow(headers)
-                for ri in range(max_rows):
-                    row_vals = []
-                    for ci in range(wks.cols):
-                        if ri < len(data_lists[ci]):
-                            row_vals.append(data_lists[ci][ri])
-                        else:
-                            row_vals.append("")
-                    writer.writerow(row_vals)
+            _write_csv_atomically(output_path, headers, data_lists)
 
             return {
                 "sheet_name": target_name,
                 "output_path": os.path.abspath(output_path),
                 "rows": max_rows,
                 "columns": len(headers),
+                "column_metadata": columns,
+                "headers_disambiguated": disambiguated,
             }
 
         result = manager.execute(_export)
@@ -362,6 +414,10 @@ def register_export_tools(mcp: Any, manager: Any) -> None:
             message=f"工作表已导出到 '{result['output_path']}'（{result['rows']} 行 x {result['columns']} 列）。",
             data=result,
             resource=manager.get_resource_context(),
+            warnings=(
+                ["重复表头已消歧；原始长名、短名及单位见 column_metadata。"]
+                if result["headers_disambiguated"] else []
+            ),
             next_suggestions=["save_project"],
         )
 
@@ -403,7 +459,7 @@ def register_export_tools(mcp: Any, manager: Any) -> None:
                     os.makedirs(save_dir, exist_ok=True)
                 saved = os.path.abspath(file_path)
                 manager.save_project_checked(op, saved)
-                manager.project_path = saved
+                manager.mark_project_opened(saved)
                 return saved
             else:
                 current = manager.resolve_project_path(op)
@@ -459,15 +515,14 @@ def register_export_tools(mcp: Any, manager: Any) -> None:
                 suggested_alternatives=["get_origin_info", "new_project", "save_project"],
             )
 
-        autosave = manager.preflight_autosave("open_project")
-
-        def _open(op: Any) -> str:
+        def _open(op: Any) -> tuple[str, dict[str, Any]]:
+            autosave = manager.preflight_autosave("open_project", op=op)
             if not op.open(file=file_path, readonly=readonly):
                 raise RuntimeError(f"Origin 未能打开项目: {file_path}")
 
             manager.active_worksheet = None
             manager.active_graph = None
-            manager.project_path = os.path.abspath(file_path)
+            manager.mark_project_opened(os.path.abspath(file_path), readonly=readonly)
 
             # 尝试将第一个工作表设为活动
             try:
@@ -479,9 +534,9 @@ def register_export_tools(mcp: Any, manager: Any) -> None:
             except Exception:
                 pass
 
-            return os.path.abspath(file_path)
+            return os.path.abspath(file_path), autosave
 
-        opened_path = manager.execute(_open)
+        opened_path, autosave = manager.execute(_open)
 
         return success_response(
             message=f"项目已打开: '{opened_path}'。",
@@ -510,15 +565,15 @@ def register_export_tools(mcp: Any, manager: Any) -> None:
         Examples:
         - new_project()
         """
-        autosave = manager.preflight_autosave("new_project")
-
-        def _new(op: Any) -> None:
+        def _new(op: Any) -> dict[str, Any]:
+            autosave: dict[str, Any] = manager.preflight_autosave("new_project", op=op)
             op.new()
             manager.active_worksheet = None
             manager.active_graph = None
-            manager.project_path = None
+            manager.mark_project_opened(None)
+            return autosave
 
-        manager.execute(_new)
+        autosave = manager.execute(_new)
 
         warnings = ["之前项目中未保存的内容已丢失。"]
         warnings.extend(collect_autosave_warnings(autosave))

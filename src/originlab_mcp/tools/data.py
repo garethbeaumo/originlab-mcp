@@ -15,6 +15,10 @@
 
 from __future__ import annotations
 
+import csv
+import io
+import math
+import re
 from typing import Any
 
 from originlab_mcp.exceptions import (
@@ -98,6 +102,64 @@ def _normalize_designations(spec: str) -> str:
         )
 
     return "".join(normalized)
+
+
+_INTEGER = re.compile(r"[+-]?[0-9]+")
+_REAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+def _parse_text_cell(cell: str) -> str | int | float:
+    """Coerce ordinary numbers, but do not silently change identifier lexemes."""
+    value = cell.strip()
+    if _INTEGER.fullmatch(value):
+        digits = value.lstrip("+-")
+        # Origin numeric cells use double precision. Integer identifiers with
+        # a leading zero or more than 53 significant bits must be passed as text.
+        if len(digits) > 1 and digits.startswith("0"):
+            return cell
+        try:
+            integer = int(value)
+        except ValueError:  # Includes Python's maximum integer-string length.
+            return cell
+        return integer if abs(integer) <= 2**53 else cell
+    if _REAL.fullmatch(value):
+        number = float(value)
+        # Do not silently round a nonzero, underflowed result to zero.
+        mantissa = re.split("[eE]", value, maxsplit=1)[0]
+        if math.isfinite(number) and (number != 0 or not re.search("[1-9]", mantissa)):
+            return number
+    return cell
+
+
+def _parse_text_table(data: str, separator: str) -> list[list[str]]:
+    if not separator or "\r" in separator or "\n" in separator:
+        raise ToolError(
+            "separator 必须为非空且不包含换行符的分隔符。",
+            error_type="invalid_input",
+            target="separator",
+            hint="例如 ','、'\\t' 或 ';'。",
+        )
+    # Preserve the legacy literal multi-character separator; quoting follows
+    # standard CSV syntax only when the delimiter is a single character.
+    try:
+        if len(separator) == 1:
+            rows = list(csv.reader(
+                io.StringIO(data.removeprefix("\ufeff"), newline=""),
+                delimiter=separator, strict=True,
+            ))
+        else:
+            rows = [line.split(separator) for line in data.splitlines()]
+    except (csv.Error, TypeError) as exc:
+        raise ToolError(
+            f"文本表格格式错误: {exc}",
+            error_type="invalid_input",
+            target="data",
+            hint="检查引号是否闭合，字段内的引号应使用两个双引号。",
+        ) from exc
+    # Ignore empty framing lines, not empty cells or inner empty records.
+    first = next((i for i, row in enumerate(rows) if row), len(rows))
+    last = next((i for i in range(len(rows) - 1, first - 1, -1) if rows[i]), first - 1)
+    return rows[first:last + 1]
 
 
 def register_data_tools(mcp: Any, manager: Any) -> None:
@@ -265,6 +327,7 @@ def register_data_tools(mcp: Any, manager: Any) -> None:
         separator: str = DEFAULT_SEPARATOR,
         sheet_name: str | None = None,
         has_header: bool = DEFAULT_HAS_HEADER,
+        text_columns: list[int] | None = None,
     ) -> dict:
         """Create a worksheet from inline text data. Suitable for user-pasted
         data or AI-generated sample data.
@@ -278,6 +341,11 @@ def register_data_tools(mcp: Any, manager: Any) -> None:
         - separator defaults to ","
         - has_header defaults to true (first row as column names)
         - sheet_name omitted: auto-named
+        - text_columns: optional 0-based column indices passed to Origin as
+          strings (e.g. sample IDs). Leading-zero and unsafe integer values
+          are also passed as strings by default.
+        - Single-character separators support CSV quoting, doubled quotes,
+          and quoted newlines; legacy multi-character separators are literal.
 
         Examples:
         - import_data_from_text(data="Name,Value\\nA,1\\nB,2\\nC,3")
@@ -291,33 +359,28 @@ def register_data_tools(mcp: Any, manager: Any) -> None:
                 hint="请提供以换行符分行、以分隔符分列的文本数据。",
             )
 
-        lines = data.strip().split("\n")
-        if len(lines) < 1:
+        records = _parse_text_table(data, separator)
+        header = [h.strip() for h in records[0]] if has_header and records else None
+        rows_data = records[1:] if has_header else records
+        if not rows_data or not any(rows_data):
             return error_response(
-                message="data 至少需要包含一行",
+                message="文本表格没有数据行。",
                 error_type="invalid_input",
                 target="data",
-                hint="请提供至少一行数据。",
+                hint="请提供至少一行数据；没有表头时设置 has_header=False。",
             )
 
-        # 解析表头和数据行
-        header = None
-        start_row = 0
-        if has_header and len(lines) > 1:
-            header = [h.strip() for h in lines[0].split(separator)]
-            start_row = 1
-
-        rows_data = []
-        for line in lines[start_row:]:
-            row = [cell.strip() for cell in line.split(separator)]
-            rows_data.append(row)
-
-        num_cols = max(
-            (len(row) for row in rows_data),
-            default=0,
-        )
+        num_cols = max((len(row) for row in rows_data), default=0)
         if header:
             num_cols = max(num_cols, len(header))
+        text_indices = set(text_columns or ())
+        if any(type(index) is not int or not 0 <= index < num_cols for index in text_indices):
+            return error_response(
+                message="text_columns 包含无效列索引。",
+                error_type="invalid_input",
+                target="text_columns",
+                hint=f"文本列索引从 0 开始；共 {num_cols} 列。",
+            )
 
         def _import(op: Any) -> dict[str, Any]:
             wks = (
@@ -328,14 +391,8 @@ def register_data_tools(mcp: Any, manager: Any) -> None:
             for col_idx in range(num_cols):
                 col_data: list[Any] = []
                 for row in rows_data:
-                    parsed_value: Any = row[col_idx] if col_idx < len(row) else ""
-                    try:
-                        parsed_value = float(parsed_value)
-                        if parsed_value == int(parsed_value):
-                            parsed_value = int(parsed_value)
-                    except (ValueError, TypeError):
-                        pass
-                    col_data.append(parsed_value)
+                    cell = row[col_idx] if col_idx < len(row) else ""
+                    col_data.append(cell if col_idx in text_indices else _parse_text_cell(cell))
 
                 lname = (
                     header[col_idx]
@@ -354,6 +411,7 @@ def register_data_tools(mcp: Any, manager: Any) -> None:
                 "cols": num_cols,
                 "separator_used": separator,
                 "has_header": has_header,
+                "text_columns": sorted(text_indices),
             }
 
         result = manager.execute(_import)
@@ -746,11 +804,11 @@ def register_data_tools(mcp: Any, manager: Any) -> None:
         - clear_worksheet()
         - clear_worksheet(start_col=1, end_col=3)
         """
-        autosave = manager.preflight_autosave("clear_worksheet")
         target_name = _resolve_worksheet_name(sheet_name, manager)
 
         def _clear(op: Any) -> dict[str, Any]:
             wks = _find_worksheet(op, target_name)
+            autosave = manager.preflight_autosave("clear_worksheet", op=op)
             if start_col is not None and end_col is not None:
                 wks.clear(start_col, c2=end_col)
             elif start_col is not None:
@@ -778,7 +836,7 @@ def register_data_tools(mcp: Any, manager: Any) -> None:
             message=msg,
             data=result,
             resource=manager.get_resource_context(),
-            warnings=collect_autosave_warnings(autosave),
+            warnings=collect_autosave_warnings(result["autosave"]),
             next_suggestions=["import_csv", "import_data_from_text"],
         )
 
@@ -908,11 +966,11 @@ def register_data_tools(mcp: Any, manager: Any) -> None:
         - delete_columns(col=0)
         - delete_columns(col=2, count=3)
         """
-        autosave = manager.preflight_autosave("delete_columns")
         target_name = _resolve_worksheet_name(sheet_name, manager)
 
         def _del(op: Any) -> dict[str, Any]:
             wks = _find_worksheet(op, target_name)
+            autosave = manager.preflight_autosave("delete_columns", op=op)
             wks.del_col(col, count)
             return {
                 "sheet_name": target_name,
@@ -928,7 +986,7 @@ def register_data_tools(mcp: Any, manager: Any) -> None:
             message=f"已删除 {count} 列，剩余 {result['remaining_cols']} 列。",
             data=result,
             resource=manager.get_resource_context(),
-            warnings=collect_autosave_warnings(autosave),
+            warnings=collect_autosave_warnings(result["autosave"]),
             next_suggestions=["get_worksheet_info"],
         )
 

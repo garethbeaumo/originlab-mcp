@@ -919,12 +919,12 @@ def register_customize_tools(mcp: Any, manager: Any) -> None:
         - remove_graph_label(label_name="Text1")
         - remove_graph_label(label_name="xb")
         """
-        autosave = manager.preflight_autosave("remove_graph_label")
         target_name = _resolve_graph_name(graph_name, manager)
 
         def _remove(op: Any) -> dict[str, Any]:
             gr = _find_graph(op, target_name)
             gl = _get_layer(gr, layer_index)
+            autosave = manager.preflight_autosave("remove_graph_label", op=op)
             gl.remove_label(label_name)
 
             return {
@@ -939,7 +939,7 @@ def register_customize_tools(mcp: Any, manager: Any) -> None:
             message=f"已移除标签 '{label_name}'。",
             data=result,
             resource=manager.get_resource_context(),
-            warnings=collect_autosave_warnings(autosave),
+            warnings=collect_autosave_warnings(result["autosave"]),
             next_suggestions=["add_text_label", "get_graph_info"],
         )
 

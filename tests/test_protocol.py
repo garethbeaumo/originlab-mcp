@@ -66,6 +66,23 @@ def wire_results(tmp_path_factory):
                     else:
                         kwargs.update(function_name="Gauss", generate_report=stage == "report")
                     results[f"{tool}_{stage}"] = await session.call_tool(tool, kwargs)
+            results["nonconverged"] = await session.call_tool("nonlinear_fit", {
+                "sheet_name": "NotConverged", "function_name": "Gauss", "x_col": 0, "y_col": 1,
+                "generate_report": True,
+            })
+            results["bad_fit_parameter"] = await session.call_tool("nonlinear_fit", {
+                "sheet_name": "FitData", "function_name": "Gauss", "x_col": 0, "y_col": 1,
+                "initial_params": {"xc": "not a number"},
+            })
+            results["paste"] = await session.call_tool("import_data_from_text", {
+                "data": 'Sample,Note,Value\n123,"a,b",1.5\n456,"x""y",2',
+                "text_columns": [0],
+            })
+            pasted = json.loads(results["paste"].content[0].text)["data"]["sheet_name"]
+            results["pasted_csv"] = await session.call_tool("export_worksheet_to_csv", {
+                "sheet_name": pasted, "output_path": str(output_dir / "pasted.csv"),
+                "include_units": True,
+            })
             results["plot_partial"] = await session.call_tool("create_plot", {"sheet_name": "PlotPartial", "x_col": 0, "y_cols": [1, 2]})
             results["export_failure"] = await session.call_tool("export_graph", {"graph_name": "ExportFailure", "output_path": str(output_dir / "single.png")})
             results["export_partial"] = await session.call_tool("export_all_graphs", {"output_dir": str(output_dir)})
@@ -155,3 +172,29 @@ def test_export_partial_over_stdio(wire_results):
     assert payload["data"]["count"] == 1
     assert payload["data"]["failed_count"] == 1
     assert payload["data"]["files"][0]["output_path"].endswith(".png")
+
+
+def test_failed_fit_status_and_invalid_parameters_over_stdio(wire_results):
+    failed = wire_results["nonconverged"]
+    assert failed.isError is True
+    payload = json.loads(failed.content[0].text)
+    assert not payload["ok"]
+    assert payload["data"]["fit_status"] == {
+        "code": -200, "converged": False, "state": "not_converged",
+    }
+    assert payload["data"]["report"]["report_range"]
+    invalid = wire_results["bad_fit_parameter"]
+    assert invalid.isError is True
+    assert json.loads(invalid.content[0].text)["error"]["target"] == "initial_params"
+
+
+def test_paste_export_over_real_stdio(wire_results):
+    import csv
+    assert wire_results["paste"].isError is False
+    result = wire_results["pasted_csv"]
+    assert result.isError is False
+    payload = json.loads(result.content[0].text)["data"]
+    with open(payload["output_path"], newline="", encoding="utf-8") as stream:
+        assert list(csv.reader(stream)) == [
+            ["Sample", "Note", "Value"], ["123", "a,b", "1.5"], ["456", 'x"y', "2"],
+        ]

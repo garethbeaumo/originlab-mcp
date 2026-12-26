@@ -7,6 +7,7 @@ classification is pure Python; OriginManager performs the actual save.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from typing import Final
@@ -77,6 +78,8 @@ class AutosavePolicy:
                 value = float(interval_raw.strip())
             except ValueError:
                 value = 300.0
+            if not math.isfinite(value):
+                value = 300.0
             interval = None if value <= 0 else value
 
         return cls(enabled=enabled, required=required, interval_seconds=interval)
@@ -105,6 +108,6 @@ def collect_autosave_warnings(status: dict) -> list[str]:
         return [message]
     if status.get("attempted") and not status.get("saved"):
         return [message]
-    if "no project path" in message:
+    if "no project path" in message or "readonly project" in message:
         return [message]
     return []

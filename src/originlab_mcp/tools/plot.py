@@ -657,13 +657,13 @@ def register_plot_tools(mcp: Any, manager: Any) -> None:
         - remove_plot_from_graph(plot_index=0)
         - remove_plot_from_graph(plot_index=2, graph_name="Graph1")
         """
-        autosave = manager.preflight_autosave("remove_plot_from_graph")
         target_graph = _resolve_graph_name(graph_name, manager)
 
         def _remove(op: Any) -> dict[str, Any]:
             gr = _find_graph(op, target_graph)
             gl = _get_layer(gr, 0)
             _get_plot(gl, plot_index)
+            autosave = manager.preflight_autosave("remove_plot_from_graph", op=op)
             gl.remove_plot(plot_index)
 
             remaining = _get_plot_count(gl)
@@ -684,7 +684,7 @@ def register_plot_tools(mcp: Any, manager: Any) -> None:
             ),
             data=result,
             resource=manager.get_resource_context(),
-            warnings=collect_autosave_warnings(autosave),
+            warnings=collect_autosave_warnings(result["autosave"]),
             next_suggestions=["get_graph_info", "export_graph"],
         )
 

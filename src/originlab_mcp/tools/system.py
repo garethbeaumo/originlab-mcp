@@ -6,13 +6,18 @@ read-only session inspection, and COM control lifecycle.
 
 from __future__ import annotations
 
+from originlab_mcp.exceptions import ToolError
 from originlab_mcp.session import build_session_snapshot
 from originlab_mcp.utils.annotations import DESTRUCTIVE, MUTATING, READ_ONLY
 from originlab_mcp.utils.autosave import collect_autosave_warnings
 from originlab_mcp.utils.constants import DEFAULT_MAX_PREVIEW_ROWS
 from originlab_mcp.utils.doctor import build_doctor_report
 from originlab_mcp.utils.helpers import tool_error_handler
-from originlab_mcp.utils.validators import error_response, success_response
+from originlab_mcp.utils.validators import (
+    error_response,
+    error_response_from_exception,
+    success_response,
+)
 
 
 def register_system_tools(mcp, manager) -> None:
@@ -278,11 +283,14 @@ def register_system_tools(mcp, manager) -> None:
                 next_suggestions=["get_origin_info", "reconnect_origin"],
             )
 
-        autosave = manager.preflight_autosave("close_origin")
-
         try:
-            manager.close_and_exit()
-            manager.project_path = None
+            autosave = manager.close_and_exit(preflight=True)
+            if autosave is None:
+                return error_response(
+                    message="Origin 连接状态已改变，未确认关闭。",
+                    error_type="internal_error", target="origin_connection",
+                    hint="请先核查当前 Origin 窗口，再确认需要关闭哪个项目。",
+                )
             return success_response(
                 message="Origin 已正确关闭，COM 连接已释放。",
                 data={"was_connected": True, "closed": True, "autosave": autosave},
@@ -290,11 +298,13 @@ def register_system_tools(mcp, manager) -> None:
                 warnings=collect_autosave_warnings(autosave),
                 next_suggestions=["get_origin_info"],
             )
+        except ToolError as e:
+            return error_response_from_exception(e)
         except Exception as e:
             return error_response(
                 message=f"关闭 Origin 时出错: {e}",
                 error_type="internal_error",
                 target="origin_connection",
-                hint="可尝试在任务管理器中手动结束 Origin64.exe 进程。",
+                hint="请先核查 Origin 窗口是否弹出对话框及项目保存状态，不要强制终止。",
                 suggested_alternatives=["save_project", "release_origin"],
             )

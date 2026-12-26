@@ -8,6 +8,7 @@ call (the lock may stay held until Origin unblocks).
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -46,6 +47,8 @@ def parse_dispatch_timeout_seconds(
         value = float(raw.strip())
     except ValueError:
         return _DEFAULT_SECONDS
+    if not math.isfinite(value):
+        return _DEFAULT_SECONDS
     if value <= 0:
         return None
     return value
@@ -69,6 +72,8 @@ def resolve_dispatch_timeout(
     try:
         value = float(override)  # type: ignore[arg-type]
     except (TypeError, ValueError):
+        return parse_dispatch_timeout_seconds(environ)
+    if not math.isfinite(value):
         return parse_dispatch_timeout_seconds(environ)
     if value <= 0:
         return None
